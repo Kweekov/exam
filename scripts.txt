@@ -1,0 +1,352 @@
+# Creating bash scripts and zipping them for the user. Files will be saved in /mnt/data/exam_scripts.zip
+import os, textwrap, zipfile
+
+out_dir = "/mnt/data/exam_scripts"
+os.makedirs(out_dir, exist_ok=True)
+
+scripts = {}
+
+scripts['isp.sh'] = textwrap.dedent("""\
+#!/bin/bash
+set -euo pipefail
+# ISP setup for ALT Linux Server 10
+echo "[ISP] Starting setup"
+hostnamectl set-hostname isp || true
+apt-get update -y
+apt-get install -y nftables
+# enable IP forwarding
+sed -i 's/net.ipv4.ip_forward = 0/net.ipv4.ip_forward = 1/' /etc/sysctl.conf || true
+# configure interfaces (ensure directory exists)
+mkdir -p /etc/net/ifaces
+echo "172.16.1.14/28" > /etc/net/ifaces/ens20/ipv4address || true
+echo "172.16.2.14/28" > /etc/net/ifaces/ens21/ipv4address || true
+# nftables NAT
+cat >> /etc/nftables/nftables.nft <<'EOF'
+table inet nat {
+  chain postrouting {
+    type nat hook postrouting priority srcnat;
+    oifname "ens19" masquerade
+  }
+}
+EOF
+systemctl enable --now nftables || true
+echo "[ISP] Finished. Rebooting..."
+reboot
+""")
+
+scripts['hq-rtr.sh'] = textwrap.dedent("""\
+#!/bin/bash
+set -euo pipefail
+# HQ Router setup for ALT Linux Server 10
+echo "[HQ-RTR] Starting setup"
+hostnamectl set-hostname hq-rtr.au-team.irpo || true
+sed -i 's/net.ipv4.ip_forward = 0/net.ipv4.ip_forward = 1/' /etc/sysctl.conf || true
+mkdir -p /etc/net/ifaces/tun /etc/net/ifaces
+echo "172.16.1.1/28" > /etc/net/ifaces/ens19/ipv4address || true
+echo "default via 172.16.1.14" > /etc/net/ifaces/ens19/ipv4route || true
+echo "nameserver 77.88.8.7" > /etc/resolv.conf || true
+echo "10.5.5.1/30" > /etc/net/ifaces/tun/ipv4address || true
+cat > /etc/net/ifaces/tun/options <<'EOF'
+TYPE=iptun
+TUNTYPE=gre
+TUNLOCAL=172.16.1.1
+TUNREMOTE=172.16.2.1
+TUNOPTIONS="ttl 64"
+HOST=ens19
+EOF
+# Install packages
+apt-get update -y
+apt-get install -y sudo frr nftables NetworkManager-tui NetworkManager-ovs isc-dhcp-server openvswitch-switch
+# nftables NAT
+cat >> /etc/nftables/nftables.nft <<'EOF'
+table inet nat {
+  chain postrouting {
+    type nat hook postrouting priority srcnat;
+    oifname "ens19" masquerade
+  }
+}
+EOF
+systemctl enable --now nftables || true
+systemctl enable --now NetworkManager || true
+systemctl enable --now openvswitch-switch || true
+# create bridge and VLANs (openvswitch commands)
+ovs-vsctl add-br hq-sw || true
+ovs-vsctl add-port hq-sw ens20 tag=100 || true
+ovs-vsctl add-port hq-sw ens21 tag=200 || true
+ovs-vsctl add-port hq-sw ens22 tag=999 || true
+ovs-vsctl add-port hq-sw vlan100 tag=100 -- set interface vlan100 type=internal || true
+ovs-vsctl add-port hq-sw vlan200 tag=200 -- set interface vlan200 type=internal || true
+ovs-vsctl add-port hq-sw vlan999 tag=999 -- set interface vlan999 type=internal || true
+systemctl restart openvswitch-switch || true
+systemctl restart NetworkManager || true
+ip link set hq-sw up || true
+# create vlan assign script
+cat > /root/vlan.sh <<'EOF'
+ip a add 192.168.0.62/26 dev vlan100 || true
+ip a add 192.168.0.78/28 dev vlan200 || true
+ip a add 192.168.0.88/29 dev vlan999 || true
+systemctl restart isc-dhcp-server || true
+EOF
+chmod +x /root/vlan.sh || true
+# ensure vlan.sh runs on login
+grep -qxF "bash /root/vlan.sh" /root/.bashrc || echo "bash /root/vlan.sh" >> /root/.bashrc
+# create admin user
+if ! id -u net_admin >/dev/null 2>&1; then
+  adduser --disabled-password --gecos "" net_admin || true
+  usermod -aG wheel net_admin || true
+  echo "net_admin ALL=(ALL:ALL) NOPASSWD: ALL" >> /etc/sudoers
+  echo -e "P@ssw0rd\nP@ssw0rd" | passwd net_admin || true
+fi
+# configure DHCP for vlan200 (appends if not present)
+DHCP_CONF="/etc/dhcp/dhcpd.conf"
+mkdir -p /etc/dhcp
+if ! grep -q "subnet 192.168.0.64 netmask 255.255.255.240" $DHCP_CONF 2>/dev/null; then
+  cat >> $DHCP_CONF <<'EOF'
+subnet 192.168.0.64 netmask 255.255.255.240 {
+  range 192.168.0.65 192.168.0.77;
+  option routers 192.168.0.78;
+  option domain-name-servers 192.168.0.1;
+  option domain-name "au-team.irpo";
+  default-lease-time 6000;
+  max-lease-time 7200;
+}
+EOF
+fi
+# enable ospfd in FRR
+sed -i 's/ospfd=no/ospfd=yes/' /etc/frr/daemons || true
+systemctl enable --now isc-dhcp-server || true
+systemctl enable --now frr || true
+timedatectl set-timezone Europe/Moscow || true
+echo "[HQ-RTR] Finished. Rebooting..."
+reboot
+""")
+
+scripts['br-rtr.sh'] = textwrap.dedent("""\
+#!/bin/bash
+set -euo pipefail
+# BR Router setup for ALT Linux Server 10
+echo "[BR-RTR] Starting setup"
+hostnamectl set-hostname br-rtr.au-team.irpo || true
+sed -i 's/net.ipv4.ip_forward = 0/net.ipv4.ip_forward = 1/' /etc/sysctl.conf || true
+mkdir -p /etc/net/ifaces/tun /etc/net/ifaces
+echo "172.16.2.1/28" > /etc/net/ifaces/ens19/ipv4address || true
+echo "default via 172.16.2.14" > /etc/net/ifaces/ens19/ipv4route || true
+echo "nameserver 77.88.8.7" > /etc/resolv.conf || true
+echo "192.168.1.30/27" > /etc/net/ifaces/ens20/ipv4address || true
+echo "10.5.5.2/30" > /etc/net/ifaces/tun/ipv4address || true
+cat > /etc/net/ifaces/tun/options <<'EOF'
+TYPE=iptun
+TUNTYPE=gre
+TUNLOCAL=172.16.2.1
+TUNREMOTE=172.16.1.1
+TUNOPTIONS="ttl 64"
+HOST=ens19
+EOF
+apt-get update -y
+apt-get install -y sudo frr nftables
+cat >> /etc/nftables/nftables.nft <<'EOF'
+table inet nat {
+  chain postrouting {
+    type nat hook postrouting priority srcnat;
+    oifname "ens19" masquerade
+  }
+}
+EOF
+if ! id -u net_admin >/dev/null 2>&1; then
+  adduser --disabled-password --gecos "" net_admin || true
+  usermod -aG wheel net_admin || true
+  echo "net_admin ALL=(ALL:ALL) NOPASSWD: ALL" >> /etc/sudoers
+  echo -e "P@ssw0rd\nP@ssw0rd" | passwd net_admin || true
+fi
+sed -i 's/ospfd=no/ospfd=yes/' /etc/frr/daemons || true
+systemctl enable --now frr || true
+systemctl enable --now nftables || true
+timedatectl set-timezone Europe/Moscow || true
+echo "[BR-RTR] Finished. Rebooting..."
+reboot
+""")
+
+scripts['hq-srv.sh'] = textwrap.dedent("""\
+#!/bin/bash
+set -euo pipefail
+# HQ Server setup for ALT Linux Server 10
+echo "[HQ-SRV] Starting setup"
+hostnamectl set-hostname hq-srv.aks.aks || true
+mkdir -p /etc/net/ifaces
+echo "192.168.0.1/26" > /etc/net/ifaces/ens19/ipv4address || true
+echo "default via 192.168.0.62" > /etc/net/ifaces/ens19/ipv4route || true
+echo "nameserver 77.88.8.7" > /etc/resolv.conf || true
+# create ssh user
+if ! id -u sshuser >/dev/null 2>&1; then
+  adduser --disabled-password --gecos "" sshuser || true
+  usermod -aG wheel sshuser || true
+  echo "sshuser ALL=(ALL:ALL) NOPASSWD: ALL" >> /etc/sudoers
+  echo -e "P@ssw0rd\nP@ssw0rd" | passwd sshuser || true
+fi
+# configure sshd settings
+grep -qxF "Port 2026" /etc/ssh/sshd_config || echo "Port 2026" >> /etc/ssh/sshd_config
+grep -qxF "AllowUsers sshuser" /etc/ssh/sshd_config || echo "AllowUsers sshuser" >> /etc/ssh/sshd_config
+grep -qxF "MaxAuthTries 2" /etc/ssh/sshd_config || echo "MaxAuthTries 2" >> /etc/ssh/sshd_config
+grep -qxF "Banner /var/banner" /etc/ssh/sshd_config || echo "Banner /var/banner" >> /etc/ssh/sshd_config
+echo "Authorized Access Only" > /var/banner || true
+timedatectl set-timezone Europe/Moscow || true
+apt-get update -y
+apt-get install -y bind9
+# configure bind zones (basic)
+mkdir -p /etc/bind/zones
+cat > /etc/bind/named.conf.local <<'EOF'
+zone "au-team.irpo" {
+  type master;
+  file "/etc/bind/zones/au-team.irpo";
+};
+zone "168.192.in-addr.arpa" {
+  type master;
+  file "/etc/bind/zones/168.192.in-addr.arpa";
+};
+EOF
+cat > /etc/bind/zones/au-team.irpo <<'EOF'
+$TTL 604800
+@ IN SOA hq-srv.au-team.irpo. root.au-team.irpo. (
+  2 ; Serial
+  604800 ; Refresh
+  86400 ; Retry
+  2419200 ; Expire
+  604800 ) ; Negative Cache TTL
+;
+@ IN NS hq-srv.au-team.irpo.
+hq-srv IN A 192.168.0.1
+hq-rtr IN A 192.168.0.62
+hq-cli IN A 192.168.0.65
+br-rtr IN A 192.168.1.30
+br-srv IN A 192.168.1.1
+web.au-team.irpi IN A 172.16.2.14
+docker.au-team.irpo IN A 172.16.1.14
+EOF
+cat > /etc/bind/zones/168.192.in-addr.arpa <<'EOF'
+$TTL 604800
+@ IN SOA hq-srv.au-team.irpo. root.au-team.irpo. (
+  2 ; Serial
+  604800 ; Refresh
+  86400 ; Retry
+  2419200 ; Expire
+  604800 ) ; Negative Cache TTL
+;
+62 IN PTR hq-rtr.au-team.irpo.
+65 IN PTR hq-cli.au-team.irpo.
+EOF
+systemctl enable --now bind9 || true
+systemctl enable --now ssh || true
+echo "[HQ-SRV] Finished. Rebooting..."
+reboot
+""")
+
+scripts['br-srv.sh'] = textwrap.dedent("""\
+#!/bin/bash
+set -euo pipefail
+# BR Server setup for ALT Linux Server 10
+echo "[BR-SRV] Starting setup"
+hostnamectl set-hostname br-srv.aks.aks || true
+mkdir -p /etc/net/ifaces
+echo "192.168.1.1/27" > /etc/net/ifaces/ens19/ipv4address || true
+echo "default via 192.168.1.30" > /etc/net/ifaces/ens19/ipv4route || true
+echo "nameserver 77.88.8.7" > /etc/resolv.conf || true
+# create ssh user
+if ! id -u sshuser >/dev/null 2>&1; then
+  adduser --disabled-password --gecos "" sshuser || true
+  usermod -aG wheel sshuser || true
+  echo "sshuser ALL=(ALL:ALL) NOPASSWD: ALL" >> /etc/sudoers
+  echo -e "P@ssw0rd\nP@ssw0rd" | passwd sshuser || true
+fi
+timedatectl set-timezone Europe/Moscow || true
+systemctl enable --now ssh || true
+echo "[BR-SRV] Finished. Rebooting..."
+reboot
+""")
+
+scripts['hq-cli.sh'] = textwrap.dedent("""\
+#!/bin/bash
+set -euo pipefail
+# HQ CLI (workstation) setup for ALT Linux Workstation 10
+echo "[HQ-CLI] Starting setup"
+hostnamectl set-hostname hq-cli.aks.aks || true
+timedatectl set-timezone Europe/Moscow || true
+mkdir -p /etc/net/ifaces
+echo "192.168.0.65/28" > /etc/net/ifaces/ens19/ipv4address || true
+echo "default via 192.168.0.78" > /etc/net/ifaces/ens19/ipv4route || true
+echo "nameserver 77.88.8.7" > /etc/resolv.conf || true
+echo "[HQ-CLI] Finished. Rebooting..."
+reboot
+""")
+
+# run.sh
+scripts['run.sh'] = textwrap.dedent("""\
+#!/bin/bash
+set -euo pipefail
+# Auto-run script: detects hostname and runs corresponding script
+HOST=$(hostname | tr '[:upper:]' '[:lower:]')
+SCRIPTDIR="$(cd "$(dirname "$0")" && pwd)"
+echo "[run] hostname detected: $HOST"
+case "$HOST" in
+  isp*)
+    bash "$SCRIPTDIR/isp.sh"
+    ;;
+  hq-rtr*|hq-rtr.*)
+    bash "$SCRIPTDIR/hq-rtr.sh"
+    ;;
+  br-rtr*|br-rtr.*)
+    bash "$SCRIPTDIR/br-rtr.sh"
+    ;;
+  hq-srv*|hq-srv.*)
+    bash "$SCRIPTDIR/hq-srv.sh"
+    ;;
+  br-srv*|br-srv.*)
+    bash "$SCRIPTDIR/br-srv.sh"
+    ;;
+  hq-cli*|hq-cli.*)
+    bash "$SCRIPTDIR/hq-cli.sh"
+    ;;
+  *)
+    echo "Unknown hostname: $HOST"
+    echo "You can run a script manually, e.g. bash $SCRIPTDIR/hq-rtr.sh"
+    ;;
+esac
+""")
+
+scripts['README.txt'] = textwrap.dedent("""\
+exam_scripts README
+====================
+
+How to use (on the exam/test stand as root):
+
+1) Copy the zip to the target machine (or use USB, scp, wget).
+2) Unpack:
+   unzip exam_scripts.zip -d /root/scripts
+3) Make scripts executable:
+   chmod +x /root/scripts/*.sh
+4) Run the automatic launcher:
+   bash /root/scripts/run.sh
+
+Notes:
+- Scripts are written for ALT Linux 10 (Server or Workstation as you specified).
+- Scripts run apt-get install -y and enable services; they perform a reboot at the end.
+- If you need to run a specific script manually, e.g. for testing before reboot:
+   bash /root/scripts/hq-rtr.sh
+- Default passwords for created users: P@ssw0rd (sys users: net_admin, sshuser).
+- Audit the scripts before running them on the real exam environment to ensure they fit local policies.
+""")
+
+# write files
+for name, content in scripts.items():
+    path = os.path.join(out_dir, name)
+    with open(path, "w") as f:
+        f.write(content)
+    os.chmod(path, 0o755)
+
+# create zip
+zip_path = "/mnt/data/exam_scripts.zip"
+with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
+    for name in scripts.keys():
+        z.write(os.path.join(out_dir, name), arcname=name)
+
+zip_path
+
