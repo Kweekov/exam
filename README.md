@@ -21,6 +21,35 @@
    ```
    Авто-ланчер выберет нужный скрипт по `hostname`.
 
+## Как скачать/скопировать на целевую машину
+
+Вариант A: git clone из репозитория (`https://github.com/Kweekov/exam`)
+```bash
+mkdir -p /root && cd /root
+git clone https://github.com/Kweekov/exam.git examm
+cp -r examm/scripts /root/scripts
+```
+
+Вариант B: скачать ZIP из GitHub
+```bash
+mkdir -p /root && cd /root
+wget -O repo.zip https://github.com/Kweekov/exam/archive/refs/heads/main.zip
+unzip repo.zip
+# распакуется в каталог exam-main
+cp -r exam-main/scripts /root/scripts
+```
+
+Вариант C: копировать по SSH с вашей рабочей машины (scp)
+```bash
+scp -r /Users/kirill/Documents/examm/scripts root@<TARGET_IP>:/root/scripts
+```
+
+После копирования установите права и запустите:
+```bash
+chmod +x /root/scripts/*.sh
+bash /root/scripts/run.sh
+```
+
 Примечания:
 - Скрипты рассчитаны на ALT Linux 10 (Server/Workstation).
 - Устанавливают пакеты через `apt-get install -y`, включают сервисы и в конце делают `reboot`.
